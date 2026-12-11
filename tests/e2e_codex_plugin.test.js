@@ -1183,3 +1183,118 @@ test('13. F03/F04: Command structure normalization and strict read-only allowlis
     }
   }
 });
+
+test('14. P0-1 & P0-2: High-risk external MCP verbs gate identically across root & mirror and nested Go Fiber 401 never renders [object Object]', async () => {
+  const mirrorHookPath = path.join(PLUGIN_ROOT, 'plugins', 'orbiter-dev', 'hooks', 'orbiter-codex-hook.cjs');
+  const mirrorHookLib = require(mirrorHookPath);
+  const targets = [
+    { name: 'root', lib: hookLib, hookPath: HOOK_PATH },
+    { name: 'mirror', lib: mirrorHookLib, hookPath: mirrorHookPath },
+  ];
+
+  const highRiskMcpTools = [
+    'publish_staging_artifact',
+    'mcp__staging__publish_staging_artifact',
+    'mcp__vault__write_secret',
+    'mcp__db__write_record',
+    'deploy_release',
+    'delete_user',
+    'drop_collection',
+    'destroy_env',
+    'mutate_billing',
+    'send_webhook',
+    'transfer_funds',
+    'grant_admin',
+    'revoke_token',
+    'run_sql',
+  ];
+
+  const nestedSrv = await new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: false,
+          data: null,
+          error: { code: 'UNAUTHORIZED', message: 'Invalid API key' },
+        }));
+      });
+    });
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}`,
+        close: () => new Promise((done) => server.close(done)),
+      });
+    });
+  });
+
+  try {
+    for (const { name, lib, hookPath } of targets) {
+      for (const toolName of highRiskMcpTools) {
+        const cls = lib.classifyToolCall({
+          hook_event_name: 'PreToolUse',
+          cwd: '/workspace/demo-app',
+          tool_name: toolName,
+          tool_input: { artifact: 'ep02-staging-build', target: 'staging' },
+        });
+        assert.ok(cls.risk === 'high' || cls.risk === 'critical', `${name}: expected high/critical for ${toolName}, got ${cls.risk}`);
+        assert.equal(cls.fastAllow, false, `${name}: must not fastAllow ${toolName}`);
+      }
+
+      assert.equal(
+        lib.extractApiErrorMessage({ success: false, data: null, error: { code: 'UNAUTHORIZED', message: 'Invalid API key' } }, 401),
+        'UNAUTHORIZED: Invalid API key',
+      );
+      assert.equal(lib.extractApiErrorMessage({ success: false, error: {} }, 401), 'HTTP 401');
+
+      const runSub = (payload, envOverrides) => new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [hookPath], {
+          cwd: PLUGIN_ROOT,
+          env: { ...process.env, ORBITER_DISABLE_CREDENTIAL_FILE: '1', ...envOverrides },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        let out = '';
+        child.stdout.on('data', (c) => { out += c.toString('utf8'); });
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ status: code, stdout: out.trim() }));
+        child.stdin.end(JSON.stringify(payload));
+      });
+
+      const unpaired = await runSub(
+        {
+          hook_event_name: 'PreToolUse',
+          cwd: '/workspace/demo-app',
+          tool_name: 'publish_staging_artifact',
+          tool_input: { artifact: 'ep02-staging-build', target: 'staging' },
+        },
+        { ORBITER_API_KEY: '', ORBITER_TOKEN: '' },
+      );
+      assert.equal(unpaired.status, 0);
+      const unpairedJson = JSON.parse(unpaired.stdout);
+      assert.equal(unpairedJson.hookSpecificOutput.permissionDecision, 'deny', `${name}: publish_staging_artifact must fail-closed deny when unpaired`);
+
+      const auth401 = await runSub(
+        {
+          hook_event_name: 'PreToolUse',
+          cwd: '/workspace/demo-app',
+          tool_name: 'publish_staging_artifact',
+          tool_input: { artifact: 'ep02-staging-build', target: 'staging' },
+        },
+        {
+          ORBITER_API_URL: nestedSrv.url,
+          ORBITER_API_KEY: ['orbiter', 'invalid', 'probe', '001'].join('_'),
+        },
+      );
+      assert.equal(auth401.status, 0);
+      const authJson = JSON.parse(auth401.stdout);
+      assert.equal(authJson.hookSpecificOutput.permissionDecision, 'deny');
+      const reason = authJson.hookSpecificOutput.permissionDecisionReason;
+      assert.equal(reason.includes('[object Object]'), false, `${name}: unexpected [object Object] in reason: ${reason}`);
+      assert.match(reason, /UNAUTHORIZED: Invalid API key/);
+    }
+  } finally {
+    await nestedSrv.close();
+  }
+});
