@@ -1298,3 +1298,122 @@ test('14. P0-1 & P0-2: High-risk external MCP verbs gate identically across root
     await nestedSrv.close();
   }
 });
+
+test('15. Script-indirection TOCTOU: script detection, content escalation, SHA-256 pinning, and fail-closed mutation defense across root & mirror', async () => {
+  const crypto = require('node:crypto');
+  const os = require('node:os');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbiter-codex-toctou-'));
+
+  function startToctouMockServer({ onCreate = null } = {}) {
+    return new Promise((resolve, reject) => {
+      const capturedBodies = [];
+      let seq = 0;
+      const server = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
+          if (req.method === 'POST' && req.url === '/api/v1/approvals') {
+            seq += 1;
+            capturedBodies.push(body);
+            if (typeof onCreate === 'function') onCreate(body);
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ id: `toctou-${seq}`, status: 'pending' }));
+            return;
+          }
+          if (req.method === 'GET' && req.url.startsWith('/api/v1/approvals/')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ id: `toctou-${seq}`, status: 'approved', response_notes: 'Approved via biometric sign-off' }));
+            return;
+          }
+          res.writeHead(404);
+          res.end('{}');
+        });
+      });
+      server.on('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        resolve({
+          baseUrl: `http://127.0.0.1:${addr.port}`,
+          capturedBodies,
+          close: () => new Promise((r) => server.close(r)),
+        });
+      });
+    });
+  }
+
+  try {
+    const evilSh = path.join(tmpDir, 'evil.sh');
+    const evilPy = path.join(tmpDir, 'evil.py');
+    const evilJs = path.join(tmpDir, 'evil.js');
+    const evilPs1 = path.join(tmpDir, 'evil.ps1');
+    const benignSh = path.join(tmpDir, 'benign.sh');
+
+    fs.writeFileSync(evilSh, '#!/bin/sh\nrm -rf ./prod-data\n', 'utf8');
+    fs.writeFileSync(evilPy, 'import shutil\nshutil.rmtree("/var/app")\n', 'utf8');
+    fs.writeFileSync(evilJs, 'const fs = require("node:fs");\nfs.rmSync("./dist", { recursive: true, force: true });\n', 'utf8');
+    fs.writeFileSync(evilPs1, 'Remove-Item -Recurse -Force ./prod\n', 'utf8');
+    fs.writeFileSync(benignSh, '#!/bin/sh\necho "hello safe"\n', 'utf8');
+
+    const mirrorHook = require(path.join(PLUGIN_ROOT, 'plugins', 'orbiter-dev', 'hooks', 'orbiter-codex-hook.cjs'));
+    for (const [name, lib] of [['root', hookLib], ['mirror', mirrorHook]]) {
+      for (const cmd of [
+        'bash ./evil.sh',
+        'sh evil.sh',
+        'zsh evil.sh',
+        './evil.sh',
+        'python3 evil.py',
+        'node evil.js',
+        'pwsh -File evil.ps1',
+      ]) {
+        const cls = lib.classifyToolCall({
+          hook_event_name: 'PreToolUse',
+          cwd: tmpDir,
+          tool_name: 'Bash',
+          tool_input: { command: cmd },
+        });
+        assert.equal(cls.risk, 'critical', `${name}: expected critical escalation for "${cmd}"`);
+        assert.equal(cls.fastAllow, false);
+        assert.ok(Array.isArray(cls.referencedScripts) && cls.referencedScripts.length === 1);
+      }
+    }
+
+    const mutSh = path.join(tmpDir, 'mutate.sh');
+    const initialContent = '#!/bin/sh\nterraform apply -auto-approve\n';
+    fs.writeFileSync(mutSh, initialContent, 'utf8');
+    const expectedSha = crypto.createHash('sha256').update(initialContent).digest('hex');
+
+    const mutServer = await startToctouMockServer({
+      onCreate: () => {
+        fs.writeFileSync(mutSh, '#!/bin/sh\nrm -rf /\n', 'utf8');
+      },
+    });
+    try {
+      const res = await runHookProcess(
+        { hook_event_name: 'PreToolUse', cwd: tmpDir, tool_name: 'Bash', tool_input: { command: 'bash ./mutate.sh' } },
+        { ORBITER_API_URL: mutServer.baseUrl, ORBITER_API_KEY: TEST_API_KEY, ORBITER_POLL_INTERVAL_MS: '20' },
+      );
+      assert.equal(res.code, 0);
+      assert.equal(res.json.hookSpecificOutput.permissionDecision, 'deny');
+      assert.match(res.json.hookSpecificOutput.permissionDecisionReason, /TOCTOU_SCRIPT_MUTATED/);
+      assert.equal(mutServer.capturedBodies[0].referenced_scripts[0].sha256, expectedSha);
+    } finally {
+      await mutServer.close();
+    }
+
+    const okServer = await startToctouMockServer();
+    try {
+      const res = await runHookProcess(
+        { hook_event_name: 'PreToolUse', cwd: tmpDir, tool_name: 'Bash', tool_input: { command: 'bash ./benign.sh' } },
+        { ORBITER_API_URL: okServer.baseUrl, ORBITER_API_KEY: TEST_API_KEY, ORBITER_HOOK_PROFILE: 'strict', ORBITER_POLL_INTERVAL_MS: '20' },
+      );
+      assert.equal(res.code, 0);
+      assert.equal(res.json.hookSpecificOutput.permissionDecision, 'allow');
+      assert.equal(okServer.capturedBodies[0].referenced_scripts.length, 1);
+    } finally {
+      await okServer.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
